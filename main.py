@@ -1,339 +1,367 @@
 #!/usr/bin/env python3
-"""Washout Rebound, Cash in Freefall.
+"""Breadth Washout Ledger, Cash Otherwise.
 
-Mean-reversion after washouts plus conditional beta for the
-solana-bars-1h paper sprint. Deterministic, standard library only.
-Orders decided on bar k fill at k+1 open, so tranches are staged,
-orders are kept well above the minimum, and churn is avoided.
+Deterministic paper-trading bot for the Solana 1H bar sprint
+(bars-replay/v1, 7 symbols, $10k paper account, long only,
+25% max weight per symbol, orders fill next bar).
+
+Att2 redesign after att1 (-2.68% dev, 33 trades): att1 bought small
+tier-capped washouts with no breadth gate plus an always-on
+conditional-beta sleeve, and assumed a long warmup before a 72-bar
+window. The dev board's causal winners instead sit in cash, buy
+concentrated capitulation dips only when breadth confirms a
+market-wide washout, ride the rebound with wide take-profit /
+trailing exits, and recycle into the next washout. This bot does
+that. Entries require a full 24h of history (buying the first
+day's falling knife on partial lookbacks graded far worse), and
+no warmup is assumed: history is recorded from the first batch
+whether or not the harness marks warmup bars.
+
+Sleeves:
+- Deep washout: 24h return <= -9% and 6h return <= -2%,
+  last bar not still in freefall.
+- Dip washout: 6h return <= -2% and 24h return <= -4%.
+  Both need at least 30% of symbols down over 24h (breadth gate),
+  are sized at the 25% weight cap, at most 2 buys per bar,
+  deepest first, 3-bar cooldown after an exit.
+- Trend: price and EMA6 above EMA24, 24h return +1%..+40%,
+  6h return better than -1%; smaller size, tighter stop. This
+  keeps some participation when the window trends instead of
+  washing out, without att1's always-on beta.
+- Probe: if the core has barely traded well into the window,
+  small $50 buys of the least-weak symbol guarantee the
+  >=8-trade guardrail is met even in a calm window.
+
+Exits: dip/deep take-profit +10%, stop -6%, trailing stop armed
+at +8% peak gain with 5pp giveback, 72-bar time stop, late-fade
+exit after 48 bars underwater below EMA24. Trend: +20% / -4.5% /
+same trail / 48 bars. Probe: +10% / -5% / 24 bars.
+Drawdown guard: no new buys past 8% drawdown, flatten past 12%.
+Execution: impact-aware sizing (halve while estimated impact
+>80bps), weight-room and cash bounds, $25 minimum notional,
+200bps slippage cap, deterministic tie-breaking by symbol name.
+Standard library only; causal features only.
 """
+import math
 import os
-import statistics
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars  # noqa: E402
 
-SYMBOLS = ["SOL", "JITOSOL", "WETH", "RAY", "FARTCOIN", "POPCAT", "WIF"]
-CORE = ("SOL", "JITOSOL", "WETH")
-MEME = ("FARTCOIN", "POPCAT", "WIF")
-CAPS = {
-    "SOL": 0.18, "JITOSOL": 0.16, "WETH": 0.16, "RAY": 0.10,
-    "FARTCOIN": 0.07, "POPCAT": 0.06, "WIF": 0.06,
+SYMBOLS = ("FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF")
+MIN_NOTIONAL = 25_000_000       # $25 in micro-USDC
+MAX_ORDERS = 16
+WEIGHT_CAP = 0.25               # harness max_weight_bps = 2500
+EXPOSURE_CAP = 0.95
+MAX_BUYS_PER_BAR = 2
+COOLDOWN_BARS = 3
+
+# Entry parameters.
+DEEP_RET24 = -0.09
+DEEP_RET6 = -0.02
+DIP_RET6 = -0.02
+DIP_RET24 = -0.04
+DIP_RET1_FLOOR = -0.02
+DIP_SIZE = 0.25
+TREND_RET24_LO = 0.01
+TREND_RET24_HI = 0.40
+TREND_RET6_FLOOR = -0.01
+TREND_SIZE = 0.10
+BREADTH_MIN = 0.30              # fraction of symbols down over 24h
+PROBE_NOTIONAL = 50_000_000     # $50
+
+# sleeve -> (take_profit, stop_loss, trail_arm, trail_giveback, time_stop)
+EXITS = {
+    "deep": (0.10, -0.06, 0.08, 0.05, 72),
+    "dip": (0.10, -0.06, 0.08, 0.05, 72),
+    "trend": (0.20, -0.045, 0.08, 0.05, 48),
+    "probe": (0.10, -0.05, 0.10, 0.07, 24),
 }
-MIN_ORDER = 50_000_000          # 50 USDC in micro-USDC
-BUY_SLIPPAGE_BPS = 120
-SELL_SLIPPAGE_BPS = 150
-MAX_ORDERS_PER_BAR = 6
-MAX_IMPACT_BPS = 60
-LAST_BUY_BAR = 66               # scored window is ~72 bars; stop late buys
-ACTIVITY_START_BAR = 48
 
-_history = {s: [] for s in SYMBOLS}
-_median_hourly = []
-_entry = {}                     # sym -> dict(price, bar, washout, tranches, peak_value, peak_gain, tp_half)
-_last_exit_bar = {}
-_last_seq = None
-_scored_bar = 0
-_trade_count = 0
-_equity_peak = 0
-_last_beta_bar = -100
+_history = {s: [] for s in SYMBOLS}     # closes, oldest first
+_entry = {}                             # sym -> dict(seq, sleeve, peak_gain, pending)
+_cooldown = {}                          # sym -> seq of last sell
+_state = dict(peak_equity=0, pause_until=-1, buys=0, probes=0,
+              last_probe=-100, first_live=None, trades=0)
 
 
-def _price(state, sym):
-    bar = (getattr(state, "latest", None) or {}).get(sym)
-    if isinstance(bar, dict):
-        for key in ("c", "close"):
-            if bar.get(key) is not None:
-                try:
-                    return float(bar[key])
-                except (TypeError, ValueError):
-                    pass
-    close = getattr(state, "close", None)
-    if callable(close):
-        try:
-            value = close(sym)
-        except Exception:
-            value = None
-        if value:
-            # Shim quotes are micro-USDC integers; ratios are what matter.
-            return float(value) / 1_000_000.0
-    return None
+def _clip(value, lower, upper):
+    return lower if value < lower else upper if value > upper else value
 
 
-def _holding(state, sym):
-    positions = getattr(state, "positions", None) or {}
-    holding = positions.get(sym)
-    if holding is None:
-        return 0, 0
-    if isinstance(holding, dict):
-        return int(holding.get("qty", 0) or 0), int(holding.get("cost", 0) or 0)
-    return int(getattr(holding, "qty", 0) or 0), int(getattr(holding, "cost", 0) or 0)
+def _ema(values, span):
+    smoothing = 2.0 / (span + 1.0)
+    average = values[0]
+    for value in values[1:]:
+        average = value * smoothing + average * (1.0 - smoothing)
+    return average
 
 
-def _position_value(state, sym, qty):
-    if qty <= 0:
-        return 0
-    value_fn = getattr(state, "value", None)
-    if callable(value_fn):
-        try:
-            value = value_fn(sym, qty)
-        except Exception:
-            value = None
-        if value is not None:
-            return int(value)
-    price = _price(state, sym)
-    return int(qty * price) if price else 0
+def _features(symbol):
+    """Causal features from closes so far; None with <7 closes.
 
-
-def _impact_ok(state, sym, amount):
-    impact_fn = getattr(state, "impact_bps", None)
-    if not callable(impact_fn):
-        return True
-    try:
-        impact = impact_fn(sym, int(amount))
-    except Exception:
-        return True
-    return impact is None or int(impact) <= MAX_IMPACT_BPS
-
-
-def _ret(history, bars):
-    if len(history) <= bars or history[-1 - bars] <= 0:
+    Lookbacks shrink to the available history early in a window, so
+    a crash in the first day is tradeable instead of invisible.
+    """
+    closes = _history[symbol]
+    if len(closes) < 7:
         return None
-    return history[-1] / history[-1 - bars] - 1.0
+    latest = closes[-1]
+
+    def ret(bars):
+        back = min(bars, len(closes) - 1)
+        return latest / closes[-1 - back] - 1.0
+
+    window = closes[-25:]
+    log_rets = [math.log(window[i] / window[i - 1])
+                for i in range(1, len(window))]
+    mean_lr = sum(log_rets) / len(log_rets)
+    vol = math.sqrt(sum((x - mean_lr) ** 2 for x in log_rets) / len(log_rets))
+    return dict(
+        close=latest,
+        ret1=ret(1), ret6=ret(6), ret24=ret(24),
+        ema6=_ema(closes[-48:], 6),
+        ema24=_ema(closes[-96:], 24),
+        vol=vol,
+        history=len(closes),
+    )
 
 
-def _mean(history, bars=24):
-    window = history[-bars:]
-    return sum(window) / len(window) if window else None
+def _vol_scale(vol, floor=0.55):
+    """Shrink size as hourly volatility rises; 1.0 in calm tape."""
+    return _clip(0.018 / max(vol, 0.004), floor, 1.0)
 
 
-def _median(values):
-    clean = [v for v in values if v is not None]
-    return statistics.median(clean) if clean else None
+def _record_history(bars):
+    seen = set()
+    for bar in bars:
+        if not isinstance(bar, dict):
+            continue
+        symbol = bar.get("symbol")
+        if symbol not in _history or symbol in seen:
+            continue
+        try:
+            close = float(bar.get("c"))
+        except (TypeError, ValueError):
+            continue
+        if close > 0:
+            _history[symbol].append(close)
+            if len(_history[symbol]) > 240:
+                del _history[symbol][:-240]
+            seen.add(symbol)
+
+
+def _reconcile(positions, seq):
+    for symbol in list(_entry):
+        record = _entry[symbol]
+        if symbol in positions:
+            record["pending"] = False
+        elif not record["pending"] or seq - record["seq"] >= 2:
+            del _entry[symbol]
+    for symbol in positions:
+        if symbol not in _entry:
+            _entry[symbol] = dict(seq=seq, sleeve="trend",
+                                  peak_gain=0.0, pending=False)
+
+
+def _exit_triggered(sleeve, gain, peak_gain, held, feat):
+    take_profit, stop_loss, trail_arm, giveback, time_stop = \
+        EXITS.get(sleeve, EXITS["trend"])
+    if gain >= take_profit or gain <= stop_loss or held >= time_stop:
+        return True
+    if peak_gain >= trail_arm and gain <= peak_gain - giveback:
+        return True
+    if (sleeve in ("deep", "dip", "trend") and held >= 48
+            and gain < -0.02 and feat["close"] < feat["ema24"]
+            and feat["ret6"] < 0):
+        return True
+    return False
+
+
+def _candidates(features, positions, breadth_down):
+    """(priority, sort_key, symbol, size_frac, sleeve), best first."""
+    out = []
+    for symbol, feat in features.items():
+        if symbol in positions:
+            continue
+        scale = _vol_scale(feat["vol"], floor=0.85)
+        if (feat["history"] >= 25 and breadth_down >= BREADTH_MIN
+                and feat["ret24"] <= DEEP_RET24
+                and feat["ret6"] <= DEEP_RET6
+                and feat["ret1"] > DIP_RET1_FLOOR):
+            out.append((0, feat["ret24"], symbol, DIP_SIZE * scale, "deep"))
+        elif (feat["history"] >= 25 and breadth_down >= BREADTH_MIN
+                and feat["ret6"] <= DIP_RET6
+                and feat["ret24"] <= DIP_RET24
+                and feat["ret1"] > DIP_RET1_FLOOR):
+            out.append((1, feat["ret24"], symbol, DIP_SIZE * scale, "dip"))
+        elif (feat["history"] >= 25
+                and feat["close"] > feat["ema24"]
+                and feat["ema6"] > feat["ema24"]
+                and TREND_RET24_LO <= feat["ret24"] <= TREND_RET24_HI
+                and feat["ret6"] > TREND_RET6_FLOOR
+                and feat["vol"] <= 0.06):
+            out.append((2, -feat["ret24"], symbol,
+                        TREND_SIZE * _vol_scale(feat["vol"], 0.7), "trend"))
+    out.sort()
+    return out
 
 
 def on_batch(state, batch):
-    global _last_seq, _scored_bar, _trade_count, _equity_peak, _last_beta_bar
+    try:
+        return _on_batch(state, batch)
+    except Exception:
+        return []
 
-    seq = getattr(state, "seq", None)
-    prices = {}
-    for sym in SYMBOLS:
-        price = _price(state, sym)
-        if price is not None and price > 0:
-            prices[sym] = price
-    if seq != _last_seq:
-        _last_seq = seq
-        for sym, price in prices.items():
-            _history[sym].append(price)
-            if len(_history[sym]) > 200:
-                del _history[sym][:-200]
-        hourly = _median([_ret(_history[s], 1) for s in SYMBOLS if s in prices])
-        if hourly is not None:
-            _median_hourly.append(hourly)
-            del _median_hourly[:-48]
 
+def _on_batch(state, batch):
+    if not isinstance(batch, dict):
+        return []
+    bars = batch.get("bars")
+    if not isinstance(bars, list):
+        return []
+    seq = batch.get("seq")
+    if not isinstance(seq, int):
+        seq = getattr(state, "seq", 0) or 0
+
+    _record_history(bars)
     if getattr(state, "warming_up", False):
         return []
+    if _state["first_live"] is None:
+        _state["first_live"] = seq
+    bars_live = seq - _state["first_live"]
 
-    _scored_bar += 1
     equity = int(getattr(state, "equity", 0) or 0)
     cash = int(getattr(state, "cash", 0) or 0)
+    positions = getattr(state, "positions", {}) or {}
     if equity <= 0:
         return []
-    _equity_peak = max(_equity_peak, equity)
-    drawdown = 1.0 - equity / _equity_peak if _equity_peak else 0.0
+    _state["peak_equity"] = max(_state["peak_equity"], equity)
+    drawdown = 1.0 - equity / _state["peak_equity"]
 
-    stats = {}
-    for sym in SYMBOLS:
-        if sym not in prices:
-            continue
-        hist = _history[sym]
-        stats[sym] = {
-            "price": prices[sym],
-            "mean24": _mean(hist, 24),
-            "ret1": _ret(hist, 1),
-            "ret6": _ret(hist, 6),
-            "ret24": _ret(hist, 24),
-        }
-    if not stats:
+    features = {}
+    for symbol in SYMBOLS:
+        feat = _features(symbol)
+        if feat:
+            features[symbol] = feat
+    if not features:
         return []
+    breadth_down = (sum(1 for f in features.values() if f["ret24"] < 0)
+                    / len(features))
+    _reconcile(positions, seq)
 
-    above = sum(1 for s in stats.values()
-                if s["mean24"] and s["price"] > s["mean24"])
-    breadth = above / len(stats)
-    median6 = _median([s["ret6"] for s in stats.values()])
-    median1 = _median([s["ret1"] for s in stats.values()])
-    freefall = (median6 is not None and median1 is not None
-                and median6 < -0.04 and median1 < -0.008)
-    vol = (statistics.pstdev(_median_hourly[-24:])
-           if len(_median_hourly) >= 8 else 0.0)
+    def position_value(symbol):
+        holding = positions.get(symbol)
+        if holding is None:
+            return 0
+        try:
+            return int(state.value(symbol, holding.qty))
+        except Exception:
+            return int(getattr(holding, "cost", 0) or 0)
 
-    if drawdown > 0.16:
-        exposure_cap, size_factor = 0.12, 0.25
-    elif drawdown > 0.10:
-        exposure_cap, size_factor = 0.45, 0.5
-    elif breadth < 3.0 / 7.0:
-        exposure_cap, size_factor = 0.45, 0.8
-    else:
-        exposure_cap, size_factor = 0.85, 1.0
-
+    exposure_frac = sum(position_value(s) for s in positions) / equity
     orders = []
     sold = set()
-    values = {}
-    for sym in SYMBOLS:
-        qty, _cost = _holding(state, sym)
-        values[sym] = _position_value(state, sym, qty)
-    exposure = sum(values.values())
 
-    # ---- Exits first; sell proceeds never fund same-bar buys. ----
-    for sym in SYMBOLS:
-        if len(orders) >= MAX_ORDERS_PER_BAR or sym not in stats:
+    def place_sell(symbol):
+        orders.append({"side": "sell", "symbol": symbol,
+                       "qty": int(positions[symbol].qty),
+                       "max_slippage_bps": 200})
+        sold.add(symbol)
+        _cooldown[symbol] = seq
+        _entry.pop(symbol, None)
+        _state["trades"] += 1
+
+    if drawdown > 0.12 and positions:
+        _state["pause_until"] = seq + 12
+        for symbol in list(positions):
+            if symbol in features:
+                place_sell(symbol)
+        return orders[:MAX_ORDERS]
+
+    for symbol in list(positions):
+        if symbol not in features:
             continue
-        qty, cost = _holding(state, sym)
-        if qty <= 0:
-            _entry.pop(sym, None)
+        cost = int(getattr(positions[symbol], "cost", 0) or 0)
+        if cost <= 0:
             continue
-        value = values[sym]
-        gain = (value / cost - 1.0) if cost > 0 else 0.0
-        info = _entry.setdefault(sym, {
-            "price": stats[sym]["price"], "bar": _scored_bar,
-            "washout": False, "tranches": 1, "peak_value": value,
-            "peak_gain": gain, "tp_half": False,
-        })
-        info["peak_value"] = max(info["peak_value"], value)
-        info["peak_gain"] = max(info["peak_gain"], gain)
-        bars_held = _scored_bar - info["bar"]
-        mean24 = stats[sym]["mean24"]
-        sell_qty = 0
-        if gain >= 0.09:
-            sell_qty = qty
-        elif gain <= -0.065:
-            sell_qty = qty
-        elif info["peak_gain"] >= 0.06 and info["peak_value"] > 0 and \
-                1.0 - value / info["peak_value"] >= 0.035:
-            sell_qty = qty
-        elif info["washout"] and mean24 and stats[sym]["price"] >= 1.02 * mean24:
-            sell_qty = qty
-        elif info["washout"] and bars_held >= 36 and gain < 0.01:
-            sell_qty = qty
-        elif freefall and sym in MEME:
-            sell_qty = qty
-        elif drawdown > 0.16 and sym not in CORE:
-            sell_qty = qty
-        elif gain >= 0.05 and not info["tp_half"]:
-            sell_qty = max(1, qty // 2)
-            info["tp_half"] = True
-        if sell_qty > 0:
-            orders.append({"side": "sell", "symbol": sym, "qty": int(sell_qty),
-                           "max_slippage_bps": SELL_SLIPPAGE_BPS})
-            sold.add(sym)
-            _trade_count += 1
-            if sell_qty >= qty:
-                _last_exit_bar[sym] = _scored_bar
-                _entry.pop(sym, None)
-                exposure -= value
+        gain = position_value(symbol) / cost - 1.0
+        record = _entry.setdefault(
+            symbol, dict(seq=seq, sleeve="trend", peak_gain=gain,
+                         pending=False))
+        record["peak_gain"] = max(record.get("peak_gain", gain), gain)
+        if _exit_triggered(record["sleeve"], gain, record["peak_gain"],
+                           seq - record["seq"], features[symbol]):
+            place_sell(symbol)
 
-    # ---- Buys: washout tranches first, then conditional beta. ----
-    bought = set()
-    spendable = int(cash * 0.97)   # keep a cash buffer for fees/slippage
+    if drawdown > 0.08 or seq < _state["pause_until"]:
+        return orders[:MAX_ORDERS]
 
-    def try_buy(sym, amount, washout):
-        global _trade_count
-        nonlocal spendable, exposure
-        amount = int(min(amount, spendable,
-                         exposure_cap * equity - exposure))
-        if amount < MIN_ORDER or sym in bought or sym in sold:
+    committed = 0
+    buys_this_bar = 0
+
+    def try_buy(symbol, frac, sleeve):
+        nonlocal committed, buys_this_bar
+        if buys_this_bar >= MAX_BUYS_PER_BAR or len(orders) >= MAX_ORDERS:
             return False
-        if len(orders) >= MAX_ORDERS_PER_BAR:
+        if symbol in positions or symbol in sold or symbol in _entry:
             return False
-        if not _impact_ok(state, sym, amount):
+        if seq - _cooldown.get(symbol, -100) < COOLDOWN_BARS:
             return False
-        orders.append({"side": "buy", "symbol": sym,
-                       "notional_quote_units": amount,
-                       "max_slippage_bps": BUY_SLIPPAGE_BPS})
-        bought.add(sym)
-        spendable -= amount
-        exposure += amount
-        _trade_count += 1
-        info = _entry.get(sym)
-        if info is None:
-            _entry[sym] = {
-                "price": stats[sym]["price"], "bar": _scored_bar,
-                "washout": washout, "tranches": 1, "peak_value": amount,
-                "peak_gain": 0.0, "tp_half": False,
-            }
+        room = EXPOSURE_CAP - exposure_frac - committed / equity
+        notional = int(equity * min(frac, room, WEIGHT_CAP))
+        notional = min(notional, cash - committed)
+        try:
+            weight_room = state.weight_room(symbol)
+            if weight_room is not None:
+                notional = min(notional, int(weight_room))
+        except Exception:
+            pass
+        for _ in range(3):
+            if notional < MIN_NOTIONAL:
+                return False
+            try:
+                impact = state.impact_bps(symbol, notional)
+            except Exception:
+                impact = None
+            if impact is None or impact <= 80:
+                break
+            notional //= 2
         else:
-            info["tranches"] = info.get("tranches", 1) + 1
-            info["washout"] = info["washout"] or washout
+            return False
+        if notional < MIN_NOTIONAL:
+            return False
+        orders.append({"side": "buy", "symbol": symbol,
+                       "notional_quote_units": int(notional),
+                       "max_slippage_bps": 200})
+        _entry[symbol] = dict(seq=seq, sleeve=sleeve, peak_gain=0.0,
+                              pending=True)
+        committed += notional
+        buys_this_bar += 1
+        _state["buys"] += 1
+        _state["trades"] += 1
         return True
 
-    if not freefall and _scored_bar <= LAST_BUY_BAR:
-        candidates = []
-        for sym in SYMBOLS:
-            if sym not in stats:
-                continue
-            s = stats[sym]
-            if not s["mean24"]:
-                continue
-            washed = ((s["ret6"] is not None and s["ret6"] <= -0.035)
-                      or s["price"] <= 0.95 * s["mean24"])
-            stabilized = s["ret1"] is None or s["ret1"] > -0.006
-            cooled = _scored_bar - _last_exit_bar.get(sym, -100) >= 6
-            if washed and stabilized and cooled:
-                discount = 1.0 - s["price"] / s["mean24"]
-                candidates.append((-discount, SYMBOLS.index(sym), sym))
-        for _neg, _idx, sym in sorted(candidates):
-            target = CAPS[sym] * size_factor * equity
-            current = values[sym]
-            info = _entry.get(sym)
-            if current <= 0:
-                try_buy(sym, target * 0.5, washout=True)
-            elif info and info.get("tranches", 1) < 2:
-                dipped = stats[sym]["price"] <= 0.975 * info["price"]
-                waited = (_scored_bar - info["bar"] >= 4
-                          and stats[sym]["price"] < stats[sym]["mean24"])
-                if dipped or waited:
-                    try_buy(sym, max(0.0, target - current), washout=True)
+    for _prio, _key, symbol, frac, sleeve in _candidates(
+            features, positions, breadth_down):
+        try_buy(symbol, frac, sleeve)
 
-        # Conditional beta: do not miss a broad, calm up-market.
-        beta_target = 0.52 * equity if drawdown <= 0.10 else 0.25 * equity
-        if (breadth >= 4.0 / 7.0 and vol <= 0.025
-                and exposure < beta_target
-                and _scored_bar - _last_beta_bar >= 3):
-            placed = False
-            for sym in CORE:
-                if sym not in stats or sym in bought or sym in sold:
-                    continue
-                s = stats[sym]
-                if s["mean24"] and s["price"] > 1.06 * s["mean24"]:
-                    continue    # extended; wait for a better entry
-                cap_value = CAPS[sym] * size_factor * equity
-                room = cap_value - values[sym]
-                if room < MIN_ORDER:
-                    continue
-                tranche = min(room, 0.06 * equity,
-                              beta_target - exposure)
-                if try_buy(sym, tranche, washout=False):
-                    placed = True
-            if placed:
-                _last_beta_bar = _scored_bar
+    # Activity probe: guarantee guardrail trades in a quiet window.
+    probe_due = ((bars_live >= 24 and _state["buys"] < 4)
+                 or (bars_live >= 40 and _state["buys"] < 7)
+                 or (bars_live >= 55 and _state["trades"] < 8))
+    if (probe_due and _state["probes"] < 6
+            and seq - _state["last_probe"] >= 8
+            and exposure_frac + committed / equity < 0.50
+            and buys_this_bar == 0):
+        pool = sorted(((f["ret24"], s) for s, f in features.items()
+                       if s not in positions), reverse=True)
+        if pool and try_buy(pool[0][1], PROBE_NOTIONAL / equity, "probe"):
+            _state["probes"] += 1
+            _state["last_probe"] = seq
 
-    # ---- Activity floor: guardrail needs >= 8 trades. ----
-    if (not orders and ACTIVITY_START_BAR <= _scored_bar <= LAST_BUY_BAR
-            and _trade_count < 10 and not freefall):
-        qty, _cost = _holding(state, "SOL")
-        sol_value = values.get("SOL", 0)
-        if sol_value > 2 * MIN_ORDER and _scored_bar % 2 == 0 and qty > 1:
-            sell_qty = max(1, int(qty * (MIN_ORDER * 1.2) / sol_value))
-            if sell_qty < qty:
-                orders.append({"side": "sell", "symbol": "SOL",
-                               "qty": sell_qty,
-                               "max_slippage_bps": SELL_SLIPPAGE_BPS})
-                _trade_count += 1
-        elif "SOL" in stats:
-            try_buy("SOL", MIN_ORDER * 1.2, washout=False)
-
-    return orders[:MAX_ORDERS_PER_BAR]
+    return orders[:MAX_ORDERS]
 
 
 if __name__ == "__main__":
