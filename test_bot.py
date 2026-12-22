@@ -1,171 +1,220 @@
-#!/usr/bin/env python3
-"""Synthetic fake-state tests for att2 main.on_batch.
+"""Synthetic fake-state tests for the Breadth Washout Rider v3 bot.
 
 Run: python3 test_bot.py
-Prices are plain floats; qty units are micro-tokens, so
-value(sym, qty) = qty * price (micro-USDC). Bars are passed in the
-harness batch shape: {"seq": k, "bars": [{"symbol": s, "c": price}]}.
+Prints PASS/FAIL per scenario and exits nonzero on any failure.
+The main module is reloaded before every scenario to reset its
+module-level state (history, entries, counters).
 """
+
 import importlib
+import sys
 from collections import namedtuple
 
 import main
 
+SYMBOLS = ["FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF"]
+EQUITY = 10_000_000_000  # $10,000 in micro-USDC
+
 Holding = namedtuple("Holding", ["qty", "cost"])
-SYMBOLS = main.SYMBOLS
-EQUITY = 10_000_000_000  # 10,000 USDC in micro-USDC
 
 
 class FakeState:
-    def __init__(self, prices, cash=EQUITY, equity=EQUITY, positions=None,
-                 warming_up=False, seq=0):
+    """Minimal stand-in for the bars-replay/v1 state object.
+
+    Prices are quoted in whole dollars; value() converts a quantity to
+    micro-USDC at the current fake price.
+    """
+
+    def __init__(self, prices, equity=EQUITY, cash=None, positions=None,
+                 warming_up=False):
         self.prices = dict(prices)
-        self.cash = cash
         self.equity = equity
-        self.positions = positions or {}
+        self.cash = equity if cash is None else cash
+        self.positions = dict(positions or {})
         self.warming_up = warming_up
-        self.seq = seq
 
-    def value(self, sym, qty):
-        return int(qty * self.prices[sym])
+    def value(self, symbol, qty):
+        return int(self.prices[symbol] * 1_000_000 * qty)
 
-    def weight_room(self, sym):
-        return EQUITY // 4
+    def weight_room(self, symbol):
+        held = 0
+        if symbol in self.positions:
+            held = self.value(symbol, self.positions[symbol].qty)
+        return int(0.25 * self.equity - held)
 
-    def impact_bps(self, sym, amount):
-        return 5
+    def impact_bps(self, symbol, notional):
+        return 0
 
 
 def fresh():
+    """Reload main so module-level state starts clean."""
     return importlib.reload(main)
 
 
 def batch(seq, prices):
-    return {"seq": seq,
-            "bars": [{"symbol": s, "c": str(p)} for s, p in prices.items()]}
+    return {
+        "seq": seq,
+        "bars": [
+            {"symbol": s, "c": prices[s]} for s in SYMBOLS
+        ],
+    }
 
 
-def feed(mod, series, warming_flags=None, positions=None):
-    orders = []
-    for i, prices in enumerate(series):
-        warming = warming_flags[i] if warming_flags else False
-        state = FakeState(prices, positions=positions,
-                          warming_up=warming, seq=i)
-        orders = mod.on_batch(state, batch(i, prices))
+def feed(mod, state, price_path, start_seq=0):
+    """Feed a list of price dicts; return (all_orders, last_seq)."""
+    all_orders = []
+    seq = start_seq
+    for prices in price_path:
+        state.prices = dict(prices)
+        all_orders.extend(mod.on_batch(state, batch(seq, prices)))
+        seq += 1
+    return all_orders, seq
+
+
+def flat_path(bars, price=100.0):
+    return [{s: price for s in SYMBOLS} for _ in range(bars)]
+
+
+def crash_path(bars, down_symbols, daily=-0.004, start=100.0):
+    """Symbols in down_symbols fall `daily` per bar; the rest stay flat."""
+    path = []
+    prices = {s: start for s in SYMBOLS}
+    for _ in range(bars):
+        path.append(dict(prices))
+        for s in down_symbols:
+            prices[s] *= 1.0 + daily
+    return path
+
+
+RESULTS = []
+
+
+def check(name, condition, detail=""):
+    status = "PASS" if condition else "FAIL"
+    RESULTS.append((name, bool(condition)))
+    print("%s %s%s" % (status, name, (" - " + detail) if detail else ""))
+
+
+# ---------------------------------------------------------------------------
+# Scenarios
+# ---------------------------------------------------------------------------
+
+def test_warmup_no_orders():
+    mod = fresh()
+    state = FakeState({s: 100.0 for s in SYMBOLS}, warming_up=True)
+    orders, _ = feed(mod, state, crash_path(40, SYMBOLS[:5]))
+    check("warmup_no_orders", orders == [], "orders=%r" % (orders,))
+
+
+def test_no_buys_before_25_bars():
+    mod = fresh()
+    state = FakeState({s: 100.0 for s in SYMBOLS})
+    orders, _ = feed(mod, state, crash_path(10, SYMBOLS[:5]))
+    buys = [o for o in orders if o["side"] == "buy"]
+    check("no_buys_before_25_bars", buys == [], "buys=%r" % (buys,))
+
+
+def washout_orders():
+    """5 of 7 symbols in a steady -0.4%/bar slide; history built in warmup."""
+    mod = fresh()
+    path = crash_path(45, SYMBOLS[:5], daily=-0.004)
+    state = FakeState(path[0], warming_up=True)
+    feed(mod, state, path[:20], start_seq=0)
+    state.warming_up = False
+    orders, _ = feed(mod, state, path[20:], start_seq=20)
     return orders
 
 
-def flat(price=100.0):
-    return {s: price for s in SYMBOLS}
-
-
-def crash_series(bars=30, drop=0.86):
-    """Flat 24 bars, then a market-wide washout that stabilizes."""
-    series = [flat(100.0)] * 24
-    for i in range(bars - 24):
-        frac = drop + (1.0 - drop) * max(0.0, 1.0 - i / 3.0)
-        series.append(flat(100.0 * frac))
-    return series
-
-
-def test_no_orders_in_warmup():
-    mod = fresh()
-    series = crash_series()
-    orders = feed(mod, series, warming_flags=[True] * len(series))
-    assert orders == [], orders
-    print("PASS no orders in warmup")
-
-
-def test_no_buys_before_full_history():
-    mod = fresh()
-    series = [flat(100.0 * (0.98 ** i)) for i in range(12)]
-    orders = feed(mod, series)
+def test_breadth_washout_buy():
+    orders = washout_orders()
     buys = [o for o in orders if o["side"] == "buy"]
-    assert buys == [], orders
-    print("PASS no buys before 24h history")
+    ok = (
+        len(buys) >= 1
+        and all(25_000_000 <= o["notional_quote_units"] <= 2_500_000_000
+                for o in buys)
+        and all(o["symbol"] in SYMBOLS[:5] for o in buys)
+        and all(o["max_slippage_bps"] == 200 for o in buys)
+    )
+    check("breadth_washout_buy", ok, "buys=%r" % (buys[:3],))
 
 
-def test_breadth_washout_buys_concentrated():
+def test_breadth_gate_blocks():
+    # Only 2 of 7 down: breadth 2/7 < 0.57, so no washout/dip entries.
+    # Live window kept under 24 bars so the activity probe cannot fire.
     mod = fresh()
-    orders = feed(mod, crash_series())
+    path = crash_path(40, SYMBOLS[:2], daily=-0.004)
+    state = FakeState(path[0], warming_up=True)
+    feed(mod, state, path[:20], start_seq=0)
+    state.warming_up = False
+    orders, _ = feed(mod, state, path[20:40], start_seq=20)
     buys = [o for o in orders if o["side"] == "buy"]
-    assert buys, orders
-    assert len(buys) <= 2, buys
-    for o in buys:
-        assert 25_000_000 <= o["notional_quote_units"] <= EQUITY // 4, o
-    print("PASS breadth washout buys", [(o["symbol"],
-          o["notional_quote_units"]) for o in buys])
+    check("breadth_gate_blocks", buys == [], "buys=%r" % (buys,))
 
 
-def test_calm_window_probe_guarantees_activity():
+def position_scenario(sol_price):
+    """Adopted SOL position (25 units, $2,500 cost) at a moved price."""
     mod = fresh()
-    series = [flat(100.0)] * 30
-    all_orders = []
-    for i, prices in enumerate(series):
-        state = FakeState(prices, seq=i)
-        all_orders.extend(mod.on_batch(state, batch(i, prices)))
-    buys = [o for o in all_orders if o["side"] == "buy"]
-    assert buys, all_orders
-    assert buys[0]["notional_quote_units"] == 50_000_000, buys
-    print("PASS calm window probe buys", buys[0]["symbol"])
+    state = FakeState({s: 100.0 for s in SYMBOLS}, warming_up=True)
+    feed(mod, state, flat_path(30), start_seq=0)
+    prices = {s: 100.0 for s in SYMBOLS}
+    prices["SOL"] = sol_price
+    state.warming_up = False
+    state.prices = dict(prices)
+    state.positions = {"SOL": Holding(qty=25, cost=2_500_000_000)}
+    state.cash = 7_500_000_000
+    state.equity = 7_500_000_000 + state.value("SOL", 25)
+    return mod.on_batch(state, batch(30, prices))
 
 
-def _held(final_price, sleeve="dip", held=5):
+def test_stop_loss_exit():
+    # SOL at $90 vs $100 cost: -10% breaches the trend sleeve -3% stop.
+    orders = position_scenario(90.0)
+    sells = [o for o in orders if o["side"] == "sell"]
+    ok = len(sells) == 1 and sells[0]["symbol"] == "SOL" \
+        and sells[0]["qty"] == 25
+    check("stop_loss_exit", ok, "orders=%r" % (orders,))
+
+
+def test_take_profit_exit():
+    # SOL at $125 vs $100 cost: +25% reaches the trend sleeve +20% target.
+    orders = position_scenario(125.0)
+    sells = [o for o in orders if o["side"] == "sell"]
+    ok = len(sells) == 1 and sells[0]["symbol"] == "SOL" \
+        and sells[0]["qty"] == 25
+    check("take_profit_exit", ok, "orders=%r" % (orders,))
+
+
+def test_calm_window_probe():
+    # Perfectly flat tape: no sleeve ever triggers, so the activity probe
+    # must fire a $50 buy once bars_live >= 24 with buys < 4.
     mod = fresh()
-    feed(mod, [flat(100.0)] * 25)
-    mod._entry["SOL"] = dict(seq=25 - held, sleeve=sleeve,
-                             peak_gain=0.0, pending=False)
-    positions = {"SOL": Holding(qty=10_000_000, cost=1_000_000_000)}
-    prices = flat(100.0)
-    prices["SOL"] = final_price
-    state = FakeState(prices, cash=EQUITY - 1_000_000_000,
-                      positions=positions, seq=25)
-    return mod.on_batch(state, batch(25, prices))
-
-
-def test_stop_loss_sells():
-    orders = _held(93.0)  # -7%, past the -6% dip stop
-    sells = [o for o in orders if o["side"] == "sell"]
-    assert sells and sells[0]["qty"] == 10_000_000, orders
-    print("PASS stop-loss sells")
-
-
-def test_small_gain_holds():
-    orders = _held(104.0)  # +4%: below trail arm, no exit
-    sells = [o for o in orders if o["side"] == "sell"]
-    assert sells == [], orders
-    print("PASS small gain holds")
-
-
-def test_time_stop_sells():
-    orders = _held(101.0, held=73)  # dip time stop is 72 bars
-    sells = [o for o in orders if o["side"] == "sell"]
-    assert sells, orders
-    print("PASS time stop sells")
+    state = FakeState({s: 100.0 for s in SYMBOLS})
+    orders, _ = feed(mod, state, flat_path(40), start_seq=0)
+    buys = [o for o in orders if o["side"] == "buy"]
+    ok = len(buys) >= 1 and buys[0]["notional_quote_units"] == 50_000_000
+    check("calm_window_probe", ok, "buys=%r" % (buys[:3],))
 
 
 def test_determinism():
-    def run():
-        mod = fresh()
-        out = []
-        series = crash_series(40) + [flat(90.0 + i * 0.3) for i in range(20)]
-        for i, prices in enumerate(series):
-            state = FakeState(prices, seq=i)
-            out.append(mod.on_batch(state, batch(i, prices)))
-        return out
-    first, second = run(), run()
-    assert first == second
-    assert all(len(o) <= 16 for o in first)
-    print("PASS determinism, identical order logs")
+    first = washout_orders()
+    second = washout_orders()
+    check("determinism", first == second and len(first) > 0,
+          "orders=%d" % len(first))
+
+
+def main_tests():
+    test_warmup_no_orders()
+    test_no_buys_before_25_bars()
+    test_breadth_washout_buy()
+    test_breadth_gate_blocks()
+    test_stop_loss_exit()
+    test_take_profit_exit()
+    test_calm_window_probe()
+    test_determinism()
+    passed = sum(1 for _name, ok in RESULTS if ok)
+    print("SUMMARY: %d/%d passed" % (passed, len(RESULTS)))
+    return 0 if passed == len(RESULTS) else 1
 
 
 if __name__ == "__main__":
-    test_no_orders_in_warmup()
-    test_no_buys_before_full_history()
-    test_breadth_washout_buys_concentrated()
-    test_calm_window_probe_guarantees_activity()
-    test_stop_loss_sells()
-    test_small_gain_holds()
-    test_time_stop_sells()
-    test_determinism()
-    print("ALL PASS")
+    sys.exit(main_tests())

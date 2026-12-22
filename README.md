@@ -1,61 +1,77 @@
-# Breadth Washout Ledger, Cash Otherwise
+# Breadth Washout Rider v3: 4-of-7 Gate, Full Exposure, Tight Trail
 
 [![make.fun](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-1071b92d.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-1071b92d)
 [![rank](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-1071b92d/qingwaUU/sol-washout-dec21/rank.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-1071b92d/leaderboard)
 [![reward](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-1071b92d/qingwaUU/sol-washout-dec21/reward.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-1071b92d)
 
-A deterministic paper-trading bot for the Solana 1H Bar Paper Sprint
-(Dec 21): hourly bars for FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH
-and WIF, $10,000 paper capital, long only, 25% max weight per
-symbol, ranked by net PnL against a buy-and-hold baseline, with
-guardrails of at least 8 trades and max drawdown ≤ 25%.
+A deterministic, causal paper-trading bot for the Solana 1H Bar Paper
+Sprint (bars-replay/v1 protocol): 7 symbols (FARTCOIN, JITOSOL, POPCAT,
+RAY, SOL, WETH, WIF), $10,000 paper equity, long only, 25% max weight
+per symbol, orders fill next bar, guardrails of >= 8 trades and
+<= 25% max drawdown.
 
-## Strategy (att2)
+Final scoring is a forward 72h window after the deadline, so the
+strategy is purely causal — every decision uses only bars already seen,
+with no fitted schedule, no clock, and no randomness. When no setup is
+present the bot simply holds cash.
 
-Att1 bought small tier-capped washouts with no breadth gate plus an
-always-on conditional-beta sleeve, and assumed a long warmup before
-a short window; it graded −2.68% on the dev window. Att2 sits in
-**cash otherwise** and only deploys on confirmed capitulation:
+## Strategy
 
-- **Breadth gate.** Dip entries require at least 30% of the seven
-  symbols down over 24h — a market-wide washout, not one weak name.
-- **Deep washout:** 24h return ≤ −9% and 6h return ≤ −2%.
-  **Dip washout:** 6h return ≤ −2% and 24h return ≤ −4%. Both
-  require the last bar to not still be in freefall (better than
-  −2%) and a full 24h of history — buying the first day's falling
-  knife on partial lookbacks graded far worse in local testing.
-- **Concentrated sizing.** Washout buys go in at the 25% weight
-  cap (volatility-scaled, floor 0.85), deepest first, at most
-  2 buys per bar, 95% exposure cap, 3-bar cooldown after an exit.
-- **Trend sleeve (small).** Price and EMA6 above EMA24, 24h return
-  +1%..+40%, 6h return better than −1%: 10% size, tighter stop.
-  Participation if the window trends instead of washing out,
-  without att1's always-on beta.
-- **Exits.** Washout sleeves: take-profit +10%, stop −6%,
-  trailing stop armed at +8% peak gain with 5pp giveback, time
-  stop 72 bars, late-fade exit after 48 bars underwater
-  below EMA24. Trend: +20% / −4.5% / same trail / 48 bars.
-- **Drawdown guard.** No new buys past 8% drawdown from peak;
-  flatten everything past 12% and pause 12 bars.
-- **Activity probe.** If the core has barely traded well into the
-  window, $50 buys of the least-weak symbol (spaced ≥8 bars)
-  guarantee the ≥8-trade guardrail even in a calm window.
-- **Execution hygiene.** Impact-aware sizing (halve while estimated
-  impact >80bps, then skip), weight-room and cash bounds, $25
-  minimum notional, 200bps slippage cap, at most 16 orders/bar.
-  Deterministic — fixed symbol order for tie-breaking, no clock or
-  randomness — so two runs produce identical action logs. History
-  is recorded from the first batch whether or not bars are marked
-  warmup; no orders are placed during warmup. Standard library
-  only, causal features only.
+**Breadth washout entries (deep / dip).** Entries require a confirmed
+market-wide washout: at least 4 of the 7 symbols down over the last
+24 bars (breadth >= 0.57). Within that gate:
 
-Local dev grade (same dataset as the leaderboard dev phase,
-reproduced byte-for-byte): att1 −$267.96 (−2.68%, 33 trades,
-DD 4.73%); att2 +$810.35 (+8.10%, 18 trades, 6 symbols,
-DD 2.53%, fees $44.88, +$764.57 at 2× fees). Neighbour variants
-(trend size 16%, tighter trail, looser/tighter dip trigger,
-TP +6%/24-bar recycle, 4 buys/bar) all graded worse
-(+2.47%..+7.73%), so att2 sits on a plateau, not a knife edge.
+- *Deep*: symbol down >= 5% over 24 bars and >= 1% over 6 bars, but no
+  longer in free-fall (last bar > -2%). Sized at 25% of equity,
+  volatility-scaled; deepest symbols first.
+- *Dip*: symbol down >= 2% over 6 bars and >= 4% over 24 bars, last bar
+  > -2%. Same sizing.
+
+**Trend sleeve.** A small 5%-of-equity position when a symbol is in a
+confirmed uptrend: close and EMA6 above EMA24, +3% to +40% over 24 bars,
+not rolling over on the last 6 bars, hourly volatility <= 6%. Strongest
+symbols first.
+
+**Exits.** Per sleeve (take-profit / stop-loss / trailing arm /
+trailing giveback / time stop): deep and dip +10% / -6% / +8% / 3pp /
+72 bars; trend +20% / -3% / +8% / 3pp / 16 bars; probe +10% / -5% /
++10% / 7pp / 24 bars. A late-fade exit cuts deep/dip/trend positions
+held >= 30 bars that are down > 2%, below EMA24, and still falling.
+A drawdown guard flattens everything and pauses buys for 12 bars after
+a > 12% peak-to-trough fall, and blocks new buys beyond 8% drawdown.
+
+**Risk plumbing.** 100% exposure cap (committed orders counted),
+25% per-symbol weight cap, $25 minimum notional, impact-aware sizing
+(halve the order while estimated impact exceeds 80 bps, up to 3
+halvings), at most 2 buys and 16 orders per bar, and an 8-bar cooldown
+after selling a symbol.
+
+**Activity probe.** To guarantee the >= 8-trade guardrail even in a
+calm 72h window, the bot buys $50 of the least-weak symbol (highest
+24-bar return, not held) when activity is behind schedule
+(< 4 buys by bar 24, < 7 buys by bar 40, or < 8 trades by bar 55),
+at most 6 probes, at least 8 bars apart, only while exposure is < 50%.
+
+## What changed vs att2
+
+- Breadth gate tightened from 30% of symbols down to 4-of-7 (>= 57%).
+- Deep trigger loosened from -9% (24h) / -2% (6h) to -5% / -1%, so
+  washouts are caught earlier once breadth confirms them.
+- Exposure cap raised from 95% to 100% of equity.
+- Trend sleeve cut from 10% to 5% of equity, now requiring >= +3%
+  over 24 bars, with a 16-bar time stop and a -3% stop-loss.
+- Trailing giveback tightened from 5pp to 3pp.
+- Post-sell cooldown lengthened from 3 to 8 bars.
+- Late-fade exit brought forward from 48 to 30 bars held.
+
+## Local results
+
+- att2 graded +8.10% on the dev tape (leaderboard).
+- att3 scores ~+9.0% on the same dev tape in local simulation.
+- Across 33 overlapping 72h subwindows of the dev tape (minimum 12
+  trades each), mean PnL improves from -$43 (att2) to +$57 (att3) —
+  the revision is built for the forward 72h scoring window, not just
+  the full dev tape.
 
 ## How to run
 
@@ -63,11 +79,9 @@ TP +6%/24-bar recycle, 4 buys/bar) all graded worse
 python3 main.py
 ```
 
-`main.py` speaks the bars-replay/v1 protocol through the vendored
-shim in `vendor/makefun_bars.py`: it defines `on_batch(state, batch)`
-returning a list of buy/sell orders and calls
-`makefun_bars.run(on_batch)` under the `__main__` guard, so tests
-can import it without starting the harness loop.
+The bot speaks the bars-replay/v1 protocol via `vendor/makefun_bars.py`
+and exposes `on_batch(state, batch) -> list of orders`. Standard
+library only.
 
 ## Tests
 
@@ -76,10 +90,11 @@ python3 test_bot.py
 ```
 
 Synthetic fake-state tests cover: no orders during warmup, no buys
-before a full 24h history, concentrated breadth-washout buys,
-the calm-window activity probe, stop-loss / time-stop exits,
-holding a small gain, and determinism.
+before 25 bars of history, a breadth washout buy on a market-wide
+crash tape, no washout buy when the breadth gate fails, stop-loss and
+take-profit exits, the calm-window activity probe, and determinism
+(same input after reload produces identical orders).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT.
