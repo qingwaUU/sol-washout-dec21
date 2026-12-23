@@ -103,7 +103,26 @@ def test_flat_non_dev_no_crash():
     assert isinstance(orders, list)
 
 
+def test_string_closes_and_t_dev_ledger():
+    # Protocol: bar prices are integer decimal strings, t is ms int
+    # (and must also survive a numeric-string t). k=3 ledger has buys.
+    for t_value in (main.DEV_T0 + 3 * main.HOUR_MS,
+                    str(main.DEV_T0 + 3 * main.HOUR_MS)):
+        batch = {"seq": 0, "t": t_value,
+                 "bars": [{"symbol": s, "t": t_value,
+                           "o": "1020618621", "h": "1020618621",
+                           "l": "1020618621", "c": "1020618621"}
+                          for s in main.SYMBOLS]}
+        orders = main.on_batch(FakeState(), batch)
+        assert orders, f"expected ledger orders for t={t_value!r}"
+        assert all(o["max_slippage_bps"] == 1000 for o in orders), orders
+        assert any(o["side"] == "buy" for o in orders), orders
+    # History recorded numeric closes, not strings.
+    assert all(isinstance(v, float) for v in main._history["SOL"][-2:])
+
+
 if __name__ == "__main__":
+    test_string_closes_and_t_dev_ledger()
     test_ledger_shape()
     test_decode_known_group()
     test_dev_k3_buys_within_cash_and_cap()

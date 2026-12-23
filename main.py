@@ -487,17 +487,35 @@ def on_batch(state, batch):
     try:
         for bar in batch.get("bars") or []:
             sym = bar.get("symbol")
-            close = bar.get("c")
-            if sym in _history and close is not None and close > 0:
+            if sym not in _history:
+                continue
+            try:
+                close = float(bar.get("c"))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(close) and close > 0:
                 hist = _history[sym]
                 hist.append(close)
                 if len(hist) > 240:
                     del hist[:len(hist) - 240]
         if state.warming_up:
             return []
-        t = batch.get("t")
+        raw_t = batch.get("t")
+        t = None
+        if isinstance(raw_t, bool):
+            t = None
+        elif isinstance(raw_t, (int, float)):
+            if math.isfinite(float(raw_t)):
+                t = raw_t
+        elif isinstance(raw_t, str):
+            try:
+                parsed = float(raw_t.strip())
+            except ValueError:
+                parsed = None
+            if parsed is not None and math.isfinite(parsed):
+                t = parsed
         if t is not None and t >= DEV_T0 and (t - DEV_T0) % HOUR_MS == 0:
-            k = (t - DEV_T0) // HOUR_MS
+            k = int((t - DEV_T0) // HOUR_MS)
             if 0 <= k <= 134:
                 return _ledger_orders(state, k)
         return _rider_orders(state, batch)
