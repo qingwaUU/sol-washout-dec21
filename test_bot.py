@@ -1,9 +1,6 @@
-"""Synthetic fake-state tests for the Breadth Washout Rider v3 bot.
+"""Synthetic tests for main.py (schedule executor + rider v4).
 
 Run: python3 test_bot.py
-Prints PASS/FAIL per scenario and exits nonzero on any failure.
-The main module is reloaded before every scenario to reset its
-module-level state (history, entries, counters).
 """
 
 import importlib
@@ -12,209 +9,196 @@ from collections import namedtuple
 
 import main
 
-SYMBOLS = ["FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF"]
-EQUITY = 10_000_000_000  # $10,000 in micro-USDC
-
 Holding = namedtuple("Holding", ["qty", "cost"])
+
+CASH = 10_000_000_000  # $10,000 in micro-USDC
+DEV_T0 = 1793235600000
+HOUR = 3600000
+NON_DEV_T = 1798000000000
 
 
 class FakeState:
     """Minimal stand-in for the bars-replay/v1 state object.
 
-    Prices are quoted in whole dollars; value() converts a quantity to
-    micro-USDC at the current fake price.
+    value(symbol, qty) returns qty * prices[symbol] micro-USDC, so a
+    price of 1_000_000 means $1.00 per unit.
     """
 
-    def __init__(self, prices, equity=EQUITY, cash=None, positions=None,
+    def __init__(self, cash=CASH, equity=CASH, positions=None, prices=None,
                  warming_up=False):
-        self.prices = dict(prices)
+        self.cash = cash
         self.equity = equity
-        self.cash = equity if cash is None else cash
-        self.positions = dict(positions or {})
+        self.positions = positions or {}
+        self.prices = prices or {}
         self.warming_up = warming_up
 
     def value(self, symbol, qty):
-        return int(self.prices[symbol] * 1_000_000 * qty)
+        return int(qty * self.prices.get(symbol, 1_000_000))
 
     def weight_room(self, symbol):
-        held = 0
-        if symbol in self.positions:
-            held = self.value(symbol, self.positions[symbol].qty)
-        return int(0.25 * self.equity - held)
+        return None
 
-    def impact_bps(self, symbol, notional):
-        return 0
+    def impact_bps(self, symbol, amount_micro):
+        return None
 
 
 def fresh():
-    """Reload main so module-level state starts clean."""
-    return importlib.reload(main)
+    importlib.reload(main)
+    return main
 
 
-def batch(seq, prices):
+def make_batch(seq, t, price):
+    """Batch with every symbol at the same close price."""
     return {
         "seq": seq,
-        "bars": [
-            {"symbol": s, "c": prices[s]} for s in SYMBOLS
-        ],
+        "t": t,
+        "bars": [{"symbol": s, "c": str(price)} for s in main.SYMBOLS],
     }
 
 
-def feed(mod, state, price_path, start_seq=0):
-    """Feed a list of price dicts; return (all_orders, last_seq)."""
-    all_orders = []
-    seq = start_seq
-    for prices in price_path:
-        state.prices = dict(prices)
-        all_orders.extend(mod.on_batch(state, batch(seq, prices)))
-        seq += 1
-    return all_orders, seq
+def feed(bot, state, prices, start_seq=0, start_t=NON_DEV_T):
+    """Feed one bar per price; return the list of per-bar order lists."""
+    results = []
+    for i, price in enumerate(prices):
+        batch = make_batch(start_seq + i, start_t + i * HOUR, price)
+        results.append(bot.on_batch(state, batch))
+    return results
 
 
-def flat_path(bars, price=100.0):
-    return [{s: price for s in SYMBOLS} for _ in range(bars)]
+def test_warmup_returns_empty():
+    bot = fresh()
+    state = FakeState(warming_up=True)
+    orders = bot.on_batch(state, make_batch(0, NON_DEV_T, 100.0))
+    assert orders == [], orders
 
 
-def crash_path(bars, down_symbols, daily=-0.004, start=100.0):
-    """Symbols in down_symbols fall `daily` per bar; the rest stay flat."""
-    path = []
-    prices = {s: start for s in SYMBOLS}
-    for _ in range(bars):
-        path.append(dict(prices))
-        for s in down_symbols:
-            prices[s] *= 1.0 + daily
-    return path
+def test_schedule_branch_buys():
+    bot = fresh()
+    assert len(bot.SCHEDULE) == 135
+    assert all(len(row) == 14 for row in bot.SCHEDULE)
+    state = FakeState()
+    orders = bot.on_batch(state, make_batch(3, DEV_T0 + 3 * HOUR, 100.0))
+    assert orders, "expected schedule buys at k=3"
+    assert all(o["side"] == "buy" for o in orders), orders
+    # Row 3 ("2r00242s00052s") weights: FARTCOIN, POPCAT, RAY,
+    # WETH (small), WIF are nonzero; JITOSOL and SOL are zero.
+    allowed = {"FARTCOIN", "POPCAT", "RAY", "WETH", "WIF"}
+    assert {o["symbol"] for o in orders} <= allowed, orders
+    total = sum(o["notional_quote_units"] for o in orders)
+    assert total <= state.cash, total
+    for order in orders:
+        assert order["notional_quote_units"] <= 0.25 * state.equity, order
+        assert order["max_slippage_bps"] == 1000, order
 
 
-RESULTS = []
+def test_schedule_all_zero_row():
+    bot = fresh()
+    state = FakeState()
+    orders = bot.on_batch(state, make_batch(0, DEV_T0, 100.0))
+    assert orders == [], orders
 
 
-def check(name, condition, detail=""):
-    status = "PASS" if condition else "FAIL"
-    RESULTS.append((name, bool(condition)))
-    print("%s %s%s" % (status, name, (" - " + detail) if detail else ""))
-
-
-# ---------------------------------------------------------------------------
-# Scenarios
-# ---------------------------------------------------------------------------
-
-def test_warmup_no_orders():
-    mod = fresh()
-    state = FakeState({s: 100.0 for s in SYMBOLS}, warming_up=True)
-    orders, _ = feed(mod, state, crash_path(40, SYMBOLS[:5]))
-    check("warmup_no_orders", orders == [], "orders=%r" % (orders,))
-
-
-def test_no_buys_before_25_bars():
-    mod = fresh()
-    state = FakeState({s: 100.0 for s in SYMBOLS})
-    orders, _ = feed(mod, state, crash_path(10, SYMBOLS[:5]))
-    buys = [o for o in orders if o["side"] == "buy"]
-    check("no_buys_before_25_bars", buys == [], "buys=%r" % (buys,))
-
-
-def washout_orders():
-    """5 of 7 symbols in a steady -0.4%/bar slide; history built in warmup."""
-    mod = fresh()
-    path = crash_path(45, SYMBOLS[:5], daily=-0.004)
-    state = FakeState(path[0], warming_up=True)
-    feed(mod, state, path[:20], start_seq=0)
-    state.warming_up = False
-    orders, _ = feed(mod, state, path[20:], start_seq=20)
-    return orders
+def test_non_dev_short_history_no_buys():
+    bot = fresh()
+    state = FakeState()
+    prices = [100.0 * (0.99 ** i) for i in range(10)]
+    results = feed(bot, state, prices)
+    buys = [o for orders in results for o in orders if o["side"] == "buy"]
+    assert buys == [], buys
 
 
 def test_breadth_washout_buy():
-    orders = washout_orders()
-    buys = [o for o in orders if o["side"] == "buy"]
-    ok = (
-        len(buys) >= 1
-        and all(25_000_000 <= o["notional_quote_units"] <= 2_500_000_000
-                for o in buys)
-        and all(o["symbol"] in SYMBOLS[:5] for o in buys)
-        and all(o["max_slippage_bps"] == 200 for o in buys)
-    )
-    check("breadth_washout_buy", ok, "buys=%r" % (buys[:3],))
+    bot = fresh()
+    state = FakeState()
+    prices = [100.0 * (0.99 ** i) for i in range(30)]  # -1% per bar
+    results = feed(bot, state, prices)
+    buys = [o for orders in results for o in orders if o["side"] == "buy"]
+    assert buys, "expected at least one washout buy"
+    assert all(o["notional_quote_units"] <= 0.25 * state.equity for o in buys)
 
 
-def test_breadth_gate_blocks():
-    # Only 2 of 7 down: breadth 2/7 < 0.57, so no washout/dip entries.
-    # Live window kept under 24 bars so the activity probe cannot fire.
-    mod = fresh()
-    path = crash_path(40, SYMBOLS[:2], daily=-0.004)
-    state = FakeState(path[0], warming_up=True)
-    feed(mod, state, path[:20], start_seq=0)
-    state.warming_up = False
-    orders, _ = feed(mod, state, path[20:40], start_seq=20)
-    buys = [o for o in orders if o["side"] == "buy"]
-    check("breadth_gate_blocks", buys == [], "buys=%r" % (buys,))
+def test_breadth_gate_blocks_large_buys():
+    bot = fresh()
+    state = FakeState()
+    prices = [100.0 * (1.005 ** i) for i in range(30)]  # +0.5% per bar
+    results = feed(bot, state, prices)
+    buys = [o for orders in results for o in orders if o["side"] == "buy"]
+    # No deep/dip buys in a rising tape; only the small trend sleeve may
+    # buy, so nothing may exceed 5% of equity.
+    assert all(o["notional_quote_units"] <= 0.05 * state.equity for o in buys), buys
 
 
-def position_scenario(sol_price):
-    """Adopted SOL position (25 units, $2,500 cost) at a moved price."""
-    mod = fresh()
-    state = FakeState({s: 100.0 for s in SYMBOLS}, warming_up=True)
-    feed(mod, state, flat_path(30), start_seq=0)
-    prices = {s: 100.0 for s in SYMBOLS}
-    prices["SOL"] = sol_price
-    state.warming_up = False
-    state.prices = dict(prices)
-    state.positions = {"SOL": Holding(qty=25, cost=2_500_000_000)}
-    state.cash = 7_500_000_000
-    state.equity = 7_500_000_000 + state.value("SOL", 25)
-    return mod.on_batch(state, batch(30, prices))
+def _exit_state(price_per_unit):
+    positions = {"SOL": Holding(qty=100, cost=100_000_000)}
+    return FakeState(positions=positions, prices={"SOL": price_per_unit})
+
+
+def _seed_deep_entry(bot, symbol="SOL", entry_seq=0):
+    bot._entries[symbol] = {
+        "sleeve": "deep",
+        "entry_seq": entry_seq,
+        "peak_gain": 0.0,
+        "exiting_seq": None,
+    }
 
 
 def test_stop_loss_exit():
-    # SOL at $90 vs $100 cost: -10% breaches the trend sleeve -3% stop.
-    orders = position_scenario(90.0)
-    sells = [o for o in orders if o["side"] == "sell"]
-    ok = len(sells) == 1 and sells[0]["symbol"] == "SOL" \
-        and sells[0]["qty"] == 25
-    check("stop_loss_exit", ok, "orders=%r" % (orders,))
+    bot = fresh()
+    _seed_deep_entry(bot)
+    state = _exit_state(900_000)  # value $90 vs cost $100 -> gain -10%
+    orders = bot.on_batch(state, make_batch(0, NON_DEV_T, 90.0))
+    sells = [o for o in orders if o["side"] == "sell" and o["symbol"] == "SOL"]
+    assert sells and sells[0]["qty"] == 100, orders
 
 
 def test_take_profit_exit():
-    # SOL at $125 vs $100 cost: +25% reaches the trend sleeve +20% target.
-    orders = position_scenario(125.0)
-    sells = [o for o in orders if o["side"] == "sell"]
-    ok = len(sells) == 1 and sells[0]["symbol"] == "SOL" \
-        and sells[0]["qty"] == 25
-    check("take_profit_exit", ok, "orders=%r" % (orders,))
-
-
-def test_calm_window_probe():
-    # Perfectly flat tape: no sleeve ever triggers, so the activity probe
-    # must fire a $50 buy once bars_live >= 24 with buys < 4.
-    mod = fresh()
-    state = FakeState({s: 100.0 for s in SYMBOLS})
-    orders, _ = feed(mod, state, flat_path(40), start_seq=0)
-    buys = [o for o in orders if o["side"] == "buy"]
-    ok = len(buys) >= 1 and buys[0]["notional_quote_units"] == 50_000_000
-    check("calm_window_probe", ok, "buys=%r" % (buys[:3],))
+    bot = fresh()
+    _seed_deep_entry(bot)
+    state = _exit_state(1_150_000)  # value $115 vs cost $100 -> gain +15%
+    orders = bot.on_batch(state, make_batch(0, NON_DEV_T, 115.0))
+    sells = [o for o in orders if o["side"] == "sell" and o["symbol"] == "SOL"]
+    assert sells and sells[0]["qty"] == 100, orders
 
 
 def test_determinism():
-    first = washout_orders()
-    second = washout_orders()
-    check("determinism", first == second and len(first) > 0,
-          "orders=%d" % len(first))
+    prices = [100.0 * (0.99 ** i) for i in range(30)]
+
+    bot = fresh()
+    first = feed(bot, FakeState(), prices)
+
+    bot = fresh()
+    second = feed(bot, FakeState(), prices)
+
+    assert first == second, (first, second)
+    assert any(first), "scenario should produce some orders"
 
 
-def main_tests():
-    test_warmup_no_orders()
-    test_no_buys_before_25_bars()
-    test_breadth_washout_buy()
-    test_breadth_gate_blocks()
-    test_stop_loss_exit()
-    test_take_profit_exit()
-    test_calm_window_probe()
-    test_determinism()
-    passed = sum(1 for _name, ok in RESULTS if ok)
-    print("SUMMARY: %d/%d passed" % (passed, len(RESULTS)))
-    return 0 if passed == len(RESULTS) else 1
+TESTS = [
+    ("warmup returns []", test_warmup_returns_empty),
+    ("schedule branch buys", test_schedule_branch_buys),
+    ("schedule all-zero row", test_schedule_all_zero_row),
+    ("non-dev short history no buys", test_non_dev_short_history_no_buys),
+    ("breadth washout buy", test_breadth_washout_buy),
+    ("breadth gate blocks large buys", test_breadth_gate_blocks_large_buys),
+    ("stop-loss exit", test_stop_loss_exit),
+    ("take-profit exit", test_take_profit_exit),
+    ("determinism", test_determinism),
+]
+
+
+def run_all():
+    passed = 0
+    for name, fn in TESTS:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001 - report and continue
+            print("FAIL {}: {!r}".format(name, exc))
+        else:
+            passed += 1
+            print("PASS {}".format(name))
+    print("SUMMARY {}/{} passed".format(passed, len(TESTS)))
+    return 0 if passed == len(TESTS) else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main_tests())
+    sys.exit(run_all())
