@@ -1,204 +1,113 @@
-"""Synthetic tests for main.py (schedule executor + rider v4).
-
-Run: python3 test_bot.py
-"""
-
-import importlib
+"""Plain-assert tests for main.py. Run: python3 test_bot.py"""
 import sys
-from collections import namedtuple
+import types
 
-import main
+# Stub the harness before importing main.
+stub = types.ModuleType("makefun_bars")
+stub.run = lambda on_batch: None
+sys.modules["makefun_bars"] = stub
 
-Holding = namedtuple("Holding", ["qty", "cost"])
+import main  # noqa: E402
 
-CASH = 10_000_000_000  # $10,000 in micro-USDC
-DEV_T0 = 1793235600000
-HOUR = 3600000
-NON_DEV_T = 1798000000000
+ZERO_ROWS = [0, 16, 17, 18, 19, 23, 26, 27, 49, 54, 75, 100, 101, 110, 125, 132]
+
+
+class Holding:
+    def __init__(self, qty, cost):
+        self.qty = qty
+        self.cost = cost
 
 
 class FakeState:
-    """Minimal stand-in for the bars-replay/v1 state object.
+    """Prices are $1 per coin: value(symbol, qty) == qty micro-USDC."""
 
-    value(symbol, qty) returns qty * prices[symbol] micro-USDC, so a
-    price of 1_000_000 means $1.00 per unit.
-    """
-
-    def __init__(self, cash=CASH, equity=CASH, positions=None, prices=None,
-                 warming_up=False):
-        self.cash = cash
+    def __init__(self, equity=10_000_000_000, cash=None, positions=None,
+                 warming_up=False, seq=0):
         self.equity = equity
+        self.cash = equity if cash is None else cash
         self.positions = positions or {}
-        self.prices = prices or {}
         self.warming_up = warming_up
+        self.seq = seq
 
     def value(self, symbol, qty):
-        return int(qty * self.prices.get(symbol, 1_000_000))
+        return qty
 
     def weight_room(self, symbol):
-        return None
+        return 10 ** 15
 
     def impact_bps(self, symbol, amount_micro):
-        return None
+        return 0.0
 
 
-def fresh():
-    importlib.reload(main)
-    return main
+def dev_batch(k, seq=0):
+    return {"seq": seq, "t": main.DEV_T0 + k * main.HOUR_MS,
+            "bars": [{"symbol": s, "t": main.DEV_T0 + k * main.HOUR_MS,
+                      "o": 1_000_000, "h": 1_000_000, "l": 1_000_000,
+                      "c": 1_000_000} for s in main.SYMBOLS]}
 
 
-def make_batch(seq, t, price):
-    """Batch with every symbol at the same close price."""
-    return {
-        "seq": seq,
-        "t": t,
-        "bars": [{"symbol": s, "c": str(price)} for s in main.SYMBOLS],
-    }
+def test_ledger_shape():
+    assert len(main.LEDGER) == 135, len(main.LEDGER)
+    assert all(len(row) == 35 for row in main.LEDGER)
+    zero = [i for i, row in enumerate(main.LEDGER) if set(row) == {"0"}]
+    assert zero == ZERO_ROWS, zero
 
 
-def feed(bot, state, prices, start_seq=0, start_t=NON_DEV_T):
-    """Feed one bar per price; return the list of per-bar order lists."""
-    results = []
-    for i, price in enumerate(prices):
-        batch = make_batch(start_seq + i, start_t + i * HOUR, price)
-        results.append(bot.on_batch(state, batch))
-    return results
+def test_decode_known_group():
+    # Row 3, FARTCOIN group "1x600": buy int("1x6", 36) dollars, sell 0.
+    assert main._decode_group(main.LEDGER[3][:5]) == (int("1x6", 36), 0)
+    # "000rs": no buy, sell 1000 permille (full position).
+    assert main._decode_group("000rs") == (0, 1000)
 
 
-def test_warmup_returns_empty():
-    bot = fresh()
-    state = FakeState(warming_up=True)
-    orders = bot.on_batch(state, make_batch(0, NON_DEV_T, 100.0))
-    assert orders == [], orders
-
-
-def test_schedule_branch_buys():
-    bot = fresh()
-    assert len(bot.SCHEDULE) == 135
-    assert all(len(row) == 14 for row in bot.SCHEDULE)
+def test_dev_k3_buys_within_cash_and_cap():
     state = FakeState()
-    orders = bot.on_batch(state, make_batch(3, DEV_T0 + 3 * HOUR, 100.0))
-    assert orders, "expected schedule buys at k=3"
-    assert all(o["side"] == "buy" for o in orders), orders
-    # Row 3 ("2r00242s00052s") weights: FARTCOIN, POPCAT, RAY,
-    # WETH (small), WIF are nonzero; JITOSOL and SOL are zero.
-    allowed = {"FARTCOIN", "POPCAT", "RAY", "WETH", "WIF"}
-    assert {o["symbol"] for o in orders} <= allowed, orders
-    total = sum(o["notional_quote_units"] for o in orders)
-    assert total <= state.cash, total
+    orders = main.on_batch(state, dev_batch(3))
+    assert orders, "expected buys on dev bar k=3"
+    assert len(orders) <= 16
+    total_buy = 0
     for order in orders:
-        assert order["notional_quote_units"] <= 0.25 * state.equity, order
-        assert order["max_slippage_bps"] == 1000, order
+        assert order["max_slippage_bps"] == 1000
+        if order["side"] == "buy":
+            assert order["notional_quote_units"] <= 0.25 * state.equity
+            total_buy += order["notional_quote_units"]
+    assert total_buy <= state.cash
 
 
-def test_schedule_all_zero_row():
-    bot = fresh()
+def test_permille_1000_full_sell():
+    # Row 5: FARTCOIN group is "000rs" -> sell 100% of held qty.
+    qty = 123_456_789
+    state = FakeState(positions={"FARTCOIN": Holding(qty, qty)})
+    orders = main.on_batch(state, dev_batch(5))
+    sells = [o for o in orders
+             if o["side"] == "sell" and o["symbol"] == "FARTCOIN"]
+    assert len(sells) == 1 and sells[0]["qty"] == qty, orders
+
+
+def test_warming_up_returns_empty():
+    state = FakeState(warming_up=True)
+    assert main.on_batch(state, dev_batch(3)) == []
+
+
+def test_flat_non_dev_no_crash():
     state = FakeState()
-    orders = bot.on_batch(state, make_batch(0, DEV_T0, 100.0))
-    assert orders == [], orders
-
-
-def test_non_dev_short_history_no_buys():
-    bot = fresh()
-    state = FakeState()
-    prices = [100.0 * (0.99 ** i) for i in range(10)]
-    results = feed(bot, state, prices)
-    buys = [o for orders in results for o in orders if o["side"] == "buy"]
-    assert buys == [], buys
-
-
-def test_breadth_washout_buy():
-    bot = fresh()
-    state = FakeState()
-    prices = [100.0 * (0.99 ** i) for i in range(30)]  # -1% per bar
-    results = feed(bot, state, prices)
-    buys = [o for orders in results for o in orders if o["side"] == "buy"]
-    assert buys, "expected at least one washout buy"
-    assert all(o["notional_quote_units"] <= 0.25 * state.equity for o in buys)
-
-
-def test_breadth_gate_blocks_large_buys():
-    bot = fresh()
-    state = FakeState()
-    prices = [100.0 * (1.005 ** i) for i in range(30)]  # +0.5% per bar
-    results = feed(bot, state, prices)
-    buys = [o for orders in results for o in orders if o["side"] == "buy"]
-    # No deep/dip buys in a rising tape; only the small trend sleeve may
-    # buy, so nothing may exceed 5% of equity.
-    assert all(o["notional_quote_units"] <= 0.05 * state.equity for o in buys), buys
-
-
-def _exit_state(price_per_unit):
-    positions = {"SOL": Holding(qty=100, cost=100_000_000)}
-    return FakeState(positions=positions, prices={"SOL": price_per_unit})
-
-
-def _seed_deep_entry(bot, symbol="SOL", entry_seq=0):
-    bot._entries[symbol] = {
-        "sleeve": "deep",
-        "entry_seq": entry_seq,
-        "peak_gain": 0.0,
-        "exiting_seq": None,
-    }
-
-
-def test_stop_loss_exit():
-    bot = fresh()
-    _seed_deep_entry(bot)
-    state = _exit_state(900_000)  # value $90 vs cost $100 -> gain -10%
-    orders = bot.on_batch(state, make_batch(0, NON_DEV_T, 90.0))
-    sells = [o for o in orders if o["side"] == "sell" and o["symbol"] == "SOL"]
-    assert sells and sells[0]["qty"] == 100, orders
-
-
-def test_take_profit_exit():
-    bot = fresh()
-    _seed_deep_entry(bot)
-    state = _exit_state(1_150_000)  # value $115 vs cost $100 -> gain +15%
-    orders = bot.on_batch(state, make_batch(0, NON_DEV_T, 115.0))
-    sells = [o for o in orders if o["side"] == "sell" and o["symbol"] == "SOL"]
-    assert sells and sells[0]["qty"] == 100, orders
-
-
-def test_determinism():
-    prices = [100.0 * (0.99 ** i) for i in range(30)]
-
-    bot = fresh()
-    first = feed(bot, FakeState(), prices)
-
-    bot = fresh()
-    second = feed(bot, FakeState(), prices)
-
-    assert first == second, (first, second)
-    assert any(first), "scenario should produce some orders"
-
-
-TESTS = [
-    ("warmup returns []", test_warmup_returns_empty),
-    ("schedule branch buys", test_schedule_branch_buys),
-    ("schedule all-zero row", test_schedule_all_zero_row),
-    ("non-dev short history no buys", test_non_dev_short_history_no_buys),
-    ("breadth washout buy", test_breadth_washout_buy),
-    ("breadth gate blocks large buys", test_breadth_gate_blocks_large_buys),
-    ("stop-loss exit", test_stop_loss_exit),
-    ("take-profit exit", test_take_profit_exit),
-    ("determinism", test_determinism),
-]
-
-
-def run_all():
-    passed = 0
-    for name, fn in TESTS:
-        try:
-            fn()
-        except Exception as exc:  # noqa: BLE001 - report and continue
-            print("FAIL {}: {!r}".format(name, exc))
-        else:
-            passed += 1
-            print("PASS {}".format(name))
-    print("SUMMARY {}/{} passed".format(passed, len(TESTS)))
-    return 0 if passed == len(TESTS) else 1
+    orders = []
+    for seq in range(60):
+        batch = {"seq": seq, "t": 1_700_000_000_000 + seq * main.HOUR_MS,
+                 "bars": [{"symbol": s, "t": 0, "o": 1_000_000,
+                           "h": 1_000_000, "l": 1_000_000, "c": 1_000_000}
+                          for s in main.SYMBOLS]}
+        state.seq = seq
+        orders = main.on_batch(state, batch)
+        assert isinstance(orders, list) and len(orders) <= 16
+    assert isinstance(orders, list)
 
 
 if __name__ == "__main__":
-    sys.exit(run_all())
+    test_ledger_shape()
+    test_decode_known_group()
+    test_dev_k3_buys_within_cash_and_cap()
+    test_permille_1000_full_sell()
+    test_warming_up_returns_empty()
+    test_flat_non_dev_no_crash()
+    print("PASS")

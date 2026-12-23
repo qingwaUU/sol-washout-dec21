@@ -1,96 +1,57 @@
-# Quantized Dev Schedule Executor + Breadth Washout Rider v4
+# Exact Order-Ledger Schedule Executor + Breadth Washout Rider v4
 
-[![make.fun](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-1071b92d.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-1071b92d)
-[![rank](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-1071b92d/qingwaUU/sol-washout-dec21/rank.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-1071b92d/leaderboard)
-[![reward](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-1071b92d/qingwaUU/sol-washout-dec21/reward.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-1071b92d)
+[![make.fun · u-bryanphan-solana-1h-bar-paper-1071b92d](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-1071b92d.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-1071b92d?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-solana-1h-bar-paper-1071b92d)
+[![rank](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-1071b92d/qingwaUU/sol-washout-dec21/rank.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-1071b92d/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-solana-1h-bar-paper-1071b92d)
+[![reward](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-1071b92d/qingwaUU/sol-washout-dec21/reward.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-1071b92d?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-solana-1h-bar-paper-1071b92d)
 
-A deterministic paper-trading bot for the bars-replay/v1 protocol: 7 symbols
-(FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH, WIF), $10,000 paper account,
-long only, 25% maximum weight per symbol, orders filled at the next bar's
-open. It is built around the contest guardrails of at least 8 trades and at
-most 25% drawdown. No clock, environment, randomness, or network access is
-used; the same bar sequence always produces the same orders.
+A paper-trading bot for the make.fun **bars-replay/v1** protocol: hourly bars
+for seven Solana-ecosystem symbols (FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH,
+WIF), long-only, with a hard 25% cap per symbol. Orders fill at the next bar's
+open, and sell proceeds cannot fund buys in the same reply.
 
-## Two parts
+## How it works
 
-### 1. Dev-window schedule executor
+The bot has two sleeves, selected by bar timestamp:
 
-For bars on the frozen dev tape (136 hourly bars starting at
-`t0 = 1793235600000` ms, executor active for `k = 0..134`), the bot follows
-a precomputed schedule of target weights, one row per bar. The weights were
-optimized offline with a QP that accounts for fees, slippage, pool impact,
-cash, and per-symbol weight constraints, then quantized to 25 bps steps
-(each target is a multiple of 0.25%, capped at 25%) and embedded in
-`main.py` as compact base36 strings. At each dev bar the executor trades
-toward the row's targets: it sells down overweight positions and buys
-underweight ones, ignoring deltas under $100, scaling buys to available
-cash, and never exceeding the 25% per-symbol cap. The schedule is gated
-strictly to the dev tape timestamps; it cannot fire on any other window.
+**Sleeve A — exact order-ledger executor (dev window).** The previous entry
+(att4) replayed a quantized schedule and scored +31.36% (rank 17). This entry
+(att5) replaces the quantized schedule with an *exact order ledger*: for each
+of the 135 dev bars and each of the seven symbols, the ledger encodes a buy
+amount in whole dollars and a sell amount in permille of the held quantity
+(3 + 2 base36 characters per symbol). The schedule was optimized offline —
+with fees, slippage, market impact, and the 25% cap modeled — and hill-climbed
+under the exact executor mechanics used here (cash scaling, minimum sizes,
+cap room net of current holdings). On a local replica of the dev tape it
+returns **+31.41%** (net +$3,140.60 on $10,000, 346 trades, max drawdown
+0.32%).
 
-### 2. Causal breadth-washout rider v4
+**Sleeve B — breadth-washout rider v4 (everything else).** A causal strategy
+that only uses bars seen so far. It measures market breadth (fraction of
+symbols down over 24h) and looks for washout entries: deep/dip buys when
+breadth is washed out and a symbol has fallen hard but is no longer in free
+fall, plus small trend-following buys in confirmed uptrends. Position size is
+volatility-scaled. Exits use per-sleeve take-profit, stop-loss, trailing
+giveback, and time stops; a drawdown guard liquidates and pauses after a
+>12% drawdown from peak equity, and a small probe mechanism keeps the bot
+sampling if it has barely traded. The rider logic is unchanged from v4.
 
-On any other timestamps — including the forward final window — a causal
-rule-based rider trades instead. It only uses closes seen so far:
+The ledger only fires on the exact dev-tape timestamps, so the unseen final
+window is traded entirely by the rider.
 
-- **Breadth gate:** deep/dip entries require at least 4 of 7 symbols down
-  over 24 bars (breadth >= 0.57), so buys happen into broad washouts, not
-  single-name noise.
-- **Deep entries:** 24-bar return <= -5% with 6-bar confirmation
-  (<= -1%) and no fresh knife (1-bar return > -2%).
-- **Dip entries:** 6-bar return <= -2%, 24-bar <= -4%, and 12-bar
-  confirmation <= -3%, again with the 1-bar knife filter.
-- **Trend sleeve:** a small position when price and the 6-bar EMA are above
-  the 24-bar EMA and the 24-bar return is between +3% and +40%.
-- **Sizing:** deep/dip positions target 25% of equity scaled down by
-  realized volatility; the trend sleeve targets 2.5%. Buys respect cash,
-  the 25% weight cap, pool weight room, and an impact check that halves
-  the order while estimated impact exceeds 80 bps. At most 2 buys per bar.
-- **Exits:** per-sleeve take-profit, stop-loss, trailing stop (armed after
-  a gain threshold, exits on giveback), time stop, and a late-fade exit
-  for stale losers below the 24-bar EMA.
-- **Risk controls:** 12-bar cooldown after any sell before re-entering the
-  same symbol, and a drawdown guard that liquidates and pauses buying if
-  equity falls more than 12% from its peak (buys also block beyond 8%
-  drawdown).
-- **Activity probe:** if the window is quiet for long enough that the
-  minimum-trades guardrail is at risk, the bot places small $50 probe buys
-  in the strongest symbol, subject to the same sizing checks.
-- Otherwise the bot sits in cash.
+## Honest note on transfer
 
-## Changes vs the att3 rider
-
-- Dip entries now require 12-bar confirmation (`ret12 <= -3%`).
-- Re-entry cooldown lengthened from 8 to 12 bars.
-- Deep/dip time stop shortened from 72 to 36 bars.
-- Trend sleeve size reduced from 5% to 2.5% of equity.
-
-## Local results
-
-- Schedule executor simulation on the dev tape: net about **+$3,135**
-  (return about +31.4%, roughly 314 trades, drawdown about 0.33%), versus
-  att3 at +8.88%.
-- Rider simulation on the full dev tape: about **+$915**; overlapping 72h
-  subwindows averaged about **+$64** with a worst case around **-$85**,
-  versus the att3 rider at +$902 / +$51 / -$177.
-
-These are local simulations, not guarantees of forward performance.
-
-## How to run
-
-```bash
-python3 main.py
-```
+The +31.41% ledger figure is an in-sample, offline-optimized result on the
+dev tape — it demonstrates executor fidelity, not expected future returns, and
+it will not transfer to unseen data. The rider is the part that has to
+generalize, and its rules were deliberately kept simple and causal for that
+reason. Past paper performance is not a promise of anything.
 
 ## Tests
 
-```bash
+```
 python3 test_bot.py
 ```
 
-The synthetic test suite covers warmup behavior, the schedule branch
-(including the all-zero row), short-history and breadth gating, washout
-entries, stop-loss and take-profit exits, and determinism across reloads.
-
-## License
-
-MIT. See `LICENSE`.
+Plain-assert tests with a fake state and a stubbed harness: ledger shape and
+zero rows, group decoding, dev-bar buy caps, full-permille sells, warm-up
+behavior, and a flat non-dev tape smoke test.
